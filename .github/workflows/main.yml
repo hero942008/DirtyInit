@@ -1,0 +1,110 @@
+name: Build DirtyInit APK & CLI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android Build-Tools, Platform 34 & NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
+
+      - name: Compile Native Binaries (dirtyinit CLI + libdfi_exploit.so)
+        run: |
+          NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$ANDROID_HOME/ndk/27.0.12077973}}"
+          CLANG="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+
+          mkdir -p build/assets build/lib/arm64-v8a
+
+          # 1. Build static dirtyinit CLI and place into assets
+          "$CLANG" -static -O2 -o build/assets/dirtyinit native/dirtyinit.c
+
+          # 2. Build JNI shared library libdfi_exploit.so (ARM64 + NEON/Crypto)
+          "$CLANG" -shared -fPIC -O2 -march=armv8-a+crypto \
+            -llog -o build/lib/arm64-v8a/libdfi_exploit.so native/dfi_exploit.c
+
+          # 3. Copy existing payload assets
+          cp app/src/main/assets/*.bin build/assets/
+
+      - name: Compile Java & Package APK (No Gradle required)
+        run: |
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+
+          mkdir -p build/obj build/dex build/apk
+
+          # 1. Link resources & AndroidManifest.xml with aapt2
+          "$BUILD_TOOLS/aapt2" link \
+            --manifest app/src/main/AndroidManifest.xml \
+            -I "$ANDROID_JAR" \
+            -A build/assets \
+            -o build/apk/unaligned.apk \
+            --auto-add-overlay
+
+          # 2. Compile DirtyInitActivity.java
+          javac -source 1.8 -target 1.8 \
+            -bootclasspath "$ANDROID_JAR" \
+            -d build/obj \
+            app/src/main/java/com/dirty/init/DirtyInitActivity.java
+
+          # 3. Convert .class files to classes.dex using d8
+          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 28 \
+            --output build/dex \
+            $(find build/obj -name "*.class")
+
+          # 4. Inject classes.dex and lib/arm64-v8a/libdfi_exploit.so into APK
+          cp build/dex/classes.dex build/apk/
+          cp -r build/lib build/apk/
+          (cd build/apk && zip -r unaligned.apk classes.dex lib/)
+
+          # 5. Zipalign & Sign APK with debug keystore
+          "$BUILD_TOOLS/zipalign" -f -p 4 build/apk/unaligned.apk build/apk/aligned.apk
+
+          keytool -genkeypair -v -keystore build/debug.keystore \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks build/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out build/DirtyInit-debug.apk \
+            build/apk/aligned.apk
+
+      - name: Verify APK & Artifacts
+        run: |
+          ls -lh build/DirtyInit-debug.apk build/assets/dirtyinit build/lib/arm64-v8a/libdfi_exploit.so
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose build/DirtyInit-debug.apk
+
+      - name: Upload DirtyInit APK & CLI Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DirtyInit-build
+          path: |
+            build/DirtyInit-debug.apk
+            build/assets/dirtyinit
+            build/lib/arm64-v8a/libdfi_exploit.so
