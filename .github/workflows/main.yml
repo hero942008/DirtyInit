@@ -17,8 +17,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -26,56 +24,43 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Prepare Android SDK & NDK
-        run: |
-          SDK_DIR="/usr/local/lib/android/sdk"
-          mkdir -p "$SDK_DIR"
-          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-
-          CMDLINE_BIN="$(find "$SDK_DIR" -path "*/cmdline-tools/*/bin/sdkmanager" -o -path "*/cmdline-tools/bin/sdkmanager" 2>/dev/null | head -n 1)"
-
-          if [ -z "$CMDLINE_BIN" ]; then
-            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
-            mkdir -p "$SDK_DIR/cmdline-tools/latest"
-            unzip -q /tmp/cmdline-tools.zip -d "$SDK_DIR/cmdline-tools/tmp"
-            mv "$SDK_DIR/cmdline-tools/tmp/cmdline-tools/"* "$SDK_DIR/cmdline-tools/latest/"
-            rm -rf /tmp/cmdline-tools.zip "$SDK_DIR/cmdline-tools/tmp"
-            CMDLINE_BIN="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
-          fi
-
-          yes | "$CMDLINE_BIN" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
-          "$CMDLINE_BIN" --sdk_root="$SDK_DIR" \
-            "platform-tools" \
-            "platforms;android-34" \
-            "build-tools;34.0.0" \
-            "ndk;27.1.12297006"
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
 
       - name: Compile Native Binaries (dirtyinit CLI + libdfi_exploit.so)
         run: |
-          SDK_DIR="$ANDROID_HOME"
-          NDK_DIR="$(find "$SDK_DIR/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
-          HOST_TAG="$(ls "$NDK_DIR/toolchains/llvm/prebuilt" | head -n 1)"
-          CLANG="$NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android28-clang"
+          NDK_DIR="${{ steps.setup-ndk.outputs.ndk-path }}"
+          CLANG="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
 
           mkdir -p build/assets build/lib/arm64-v8a
 
+          # 1. Build static dirtyinit CLI and place into assets
           "$CLANG" -static -O2 -o build/assets/dirtyinit native/dirtyinit.c
+
+          # 2. Build JNI shared library libdfi_exploit.so (ARM64 + NEON/Crypto)
           "$CLANG" -shared -fPIC -O2 -march=armv8-a+crypto \
             -llog -o build/lib/arm64-v8a/libdfi_exploit.so native/dfi_exploit.c
 
+          # 3. Copy payload assets
           if ls app/src/main/assets/*.bin >/dev/null 2>&1; then
             cp app/src/main/assets/*.bin build/assets/
           fi
 
-      - name: Compile Java & Package APK (No Gradle required)
+      - name: Compile Java & Package APK
         run: |
-          SDK_DIR="$ANDROID_HOME"
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           BUILD_TOOLS="$(find "$SDK_DIR/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
-          ANDROID_JAR="$SDK_DIR/platforms/android-34/android.jar"
+          ANDROID_JAR="$(find "$SDK_DIR/platforms" -name "android.jar" | sort -V | tail -n 1)"
+
+          echo "Using BUILD_TOOLS=$BUILD_TOOLS"
+          echo "Using ANDROID_JAR=$ANDROID_JAR"
 
           mkdir -p build/obj build/dex build/apk
 
+          # 1. Link resources & AndroidManifest.xml with aapt2
           "$BUILD_TOOLS/aapt2" link \
             --manifest app/src/main/AndroidManifest.xml \
             -I "$ANDROID_JAR" \
@@ -83,20 +68,24 @@ jobs:
             -o build/apk/unaligned.apk \
             --auto-add-overlay
 
+          # 2. Compile Java using --release 11 (fixes LambdaMetafactory error)
           find app/src/main/java -name "*.java" > build/sources.list
-          javac -source 1.8 -target 1.8 \
-            -bootclasspath "$ANDROID_JAR" \
+          javac --release 11 \
+            -classpath "$ANDROID_JAR" \
             -d build/obj \
             @build/sources.list
 
+          # 3. Convert .class files to classes.dex using d8 (handles Java 11 lambdas)
           "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 28 \
             --output build/dex \
             $(find build/obj -name "*.class")
 
+          # 4. Inject classes.dex and lib/arm64-v8a/libdfi_exploit.so into APK
           cp build/dex/classes.dex build/apk/
           cp -r build/lib build/apk/
           (cd build/apk && zip -r unaligned.apk classes.dex lib/)
 
+          # 5. Zipalign & Sign APK
           "$BUILD_TOOLS/zipalign" -f -p 4 build/apk/unaligned.apk build/apk/aligned.apk
 
           keytool -genkeypair -v -keystore build/debug.keystore \
@@ -113,12 +102,12 @@ jobs:
 
       - name: Verify APK & Artifacts
         run: |
-          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BUILD_TOOLS="$(find "$SDK_DIR/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
           ls -lh build/DirtyInit-debug.apk build/assets/dirtyinit build/lib/arm64-v8a/libdfi_exploit.so
           "$BUILD_TOOLS/apksigner" verify --verbose build/DirtyInit-debug.apk
 
       - name: Upload DirtyInit APK & CLI Artifacts
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: DirtyInit-build
@@ -126,4 +115,3 @@ jobs:
             build/DirtyInit-debug.apk
             build/assets/dirtyinit
             build/lib/arm64-v8a/libdfi_exploit.so
-          if-no-files-found: ignore
